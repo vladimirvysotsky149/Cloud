@@ -1,0 +1,36 @@
+- name: Deploy Flask + NGINX + PostgreSQL (local)
+  hosts: localhost           # or "localhost" if you prefer
+  become: yes
+  tasks:
+    # Задачи из common роли
+    - name: Update apt cache
+      apt:
+        update_cache: yes
+
+    - name: Install base packages
+      apt:
+        name:
+          - python3
+          - python3-pip
+          - python3-venv
+          - git
+        state: present
+
+    # Задачи из app роли
+    - name: Create app user
+      user:
+        name: flaskapp
+        system: yes
+        create_home: yes
+
+    # Задачи из nginx роли
+    - name: Install nginx
+      apt:
+        name: nginx
+        state: present
+
+    - name: Start nginx
+      service:
+        name: nginx
+        state: started
+        enabled: yes
