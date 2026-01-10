@@ -1,0 +1,195 @@
+# simple-nginx-fluentbit.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: nginx-simple-config
+data:
+  nginx.conf: |
+    events {
+        worker_connections 1024;
+    }
+    
+    http {
+        include       /etc/nginx/mime.types;
+        default_type  application/octet-stream;
+        
+        # Стандартный combined формат (без request_time)
+        log_format custom_combined '$remote_addr - $remote_user [$time_local] '
+                                  '"$request" $status $body_bytes_sent '
+                                  '"$http_referer" "$http_user_agent" '
+                                  '"$request_time"';
+        
+        access_log /var/log/nginx/access.log custom_combined;
+        error_log  /var/log/nginx/error.log warn;
+        
+        sendfile        on;
+        keepalive_timeout  65;
+        
+        server {
+            listen       80;
+            server_name  localhost;
+            
+            location / {
+                root   /usr/share/nginx/html;
+                index  index.html index.htm;
+            }
+            
+            location /health {
+                return 200 'healthy\n';
+                add_header Content-Type text/plain;
+            }
+        }
+    }
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: fluent-bit-simple-config
+data:
+  fluent-bit.conf: |
+    [SERVICE]
+        Flush        5
+        Log_Level    info
+        Daemon       off
+        Parsers_File parsers.conf
+        HTTP_Server  On
+        HTTP_Listen  0.0.0.0
+        HTTP_Port    2020    
+    
+    [INPUT]
+        Name              tail
+        Tag               nginx.access
+        Path              /var/log/nginx/access.log
+        Parser            nginx
+        Mem_Buf_Limit     5MB
+        Skip_Long_Lines   On
+        Refresh_Interval  10
+    
+    [FILTER]
+        Name          modify
+        Match         nginx.access
+        Rename        method http_method
+        Rename        code   http_status
+
+    [FILTER]
+        Name          log_to_metrics
+        Match         nginx.access
+        Tag           nginx_metrics
+        Metric_Mode   counter
+        Metric_Name   nginx_http_requests_total
+        Metric_Description   Total number of HTTP requests
+        Add_Label     method $http_method 
+        Add_Label     status $http_status
+
+    [FILTER]
+        Name          log_to_metrics
+        Match         nginx.access
+        Tag           nginx_metrics
+        Metric_Name   nginx_request_duration_seconds
+        Metric_Mode   histogram
+        Metric_Description   Nginx request duration in seconds
+        Value_Field   request_time
+
+    [OUTPUT]
+        Name        stdout
+        Match       *
+        Format      json_lines
+    
+    [OUTPUT]
+        Name        prometheus_exporter
+        Match       nginx_metrics
+        Host        0.0.0.0
+        Port        2021
+
+  parsers.conf: |
+    [PARSER]
+        Name   nginx
+        Format regex
+        Regex ^(?<remote>[^ ]*) (?<host>[^ ]*) (?<user>[^ ]*) \[(?<time>[^\]]*)\] "(?<method>\S+)(?: +(?<path>[^\"]*?)(?: +\S*)?)? (?<proto>[^ ]*)" (?<code>[^ ]*) (?<size>[^ ]*)(?: "(?<referer>[^\"]*)" "(?<agent>[^\"]*)" "(?<request_time>[^"]*)")?$
+        Time_Key time
+        Time_Format %d/%b/%Y:%H:%M:%S %z
+        Types code:integer size:integer
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nginx-fluent-simple
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: nginx-fluent-simple
+  template:
+    metadata:
+      labels:
+        app: nginx-fluent-simple
+    spec:
+      volumes:
+      - name: shared-logs
+        emptyDir: {}
+      - name: nginx-config
+        configMap:
+          name: nginx-simple-config
+      - name: fluent-bit-config
+        configMap:
+          name: fluent-bit-simple-config
+      
+      initContainers:
+      - name: init-logs
+        image: busybox
+        command: ['mkdir', '-p', '/var/log/nginx']
+        volumeMounts:
+        - name: shared-logs
+          mountPath: /var/log/nginx
+          
+      containers:
+      - name: nginx
+        image: nginx:alpine
+        ports:
+        - containerPort: 80
+        volumeMounts:
+        - name: shared-logs
+          mountPath: /var/log/nginx
+        - name: nginx-config
+          mountPath: /etc/nginx/nginx.conf
+          subPath: nginx.conf
+        
+      - name: fluent-bit
+        image: fluent/fluent-bit:latest
+        ports:
+        - containerPort: 2020
+          name: fb-metrics
+        - containerPort: 2021
+          name: pr-metrics
+        volumeMounts:
+        - name: shared-logs
+          mountPath: /var/log/nginx
+          readOnly: true
+        - name: fluent-bit-config
+          mountPath: /fluent-bit/etc/fluent-bit.conf
+          subPath: fluent-bit.conf
+        - name: fluent-bit-config
+          mountPath: /fluent-bit/etc/parsers.conf
+          subPath: parsers.conf
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nginx-fluent-simple-service
+spec:
+  selector:
+    app: nginx-fluent-simple
+  ports:
+  - port: 80
+    targetPort: 80
+    name: nginx-http
+  - port: 2020
+    targetPort: 2020
+    name: fb-metrics
+  - port: 2021
+    targetPort: 2021
+    name: pr-metrics  
+  type: NodePort
